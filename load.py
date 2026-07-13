@@ -1,0 +1,169 @@
+"""
+load.py — Loads the cleaned listing + ranking parquet output into a
+small SQLite warehouse.
+
+Reads:  data/processed/listings.parquet
+        data/processed/make_ranking.parquet
+        data/processed/model_ranking.parquet
+Writes: data/warehouse/saudi_cars.db  (tables: listings, make_ranking, model_ranking)
+
+Why SQLite: same reasoning as the Warsaw jobs pipeline — zero setup, one
+portable file, opens directly in Power BI / DB Browser for SQLite / any
+SQL client. `listings` is keyed on a synthetic hash of its own content so
+re-running load after a fresh crawl snapshot upserts instead of duplicating.
+
+Run:
+  python load.py
+"""
+
+import hashlib
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
+BASE_DIR = Path(__file__).parent
+PROCESSED_DIR = BASE_DIR / "data" / "processed"
+WAREHOUSE_DIR = BASE_DIR / "data" / "warehouse"
+DB_PATH = WAREHOUSE_DIR / "saudi_cars.db"
+
+LISTINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS listings (
+    listing_id      TEXT PRIMARY KEY,
+    make            TEXT,
+    model           TEXT,
+    trim            TEXT,
+    year            TEXT,
+    condition       TEXT,
+    price_sar       INTEGER,
+    mileage_km      INTEGER,
+    fuel            TEXT,
+    spec            TEXT,
+    city            TEXT,
+    neighborhood    TEXT,
+    listing_title   TEXT,
+    source_page     TEXT,
+    loaded_at_utc   TEXT NOT NULL
+);
+"""
+
+RANKING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS make_ranking (
+    make            TEXT PRIMARY KEY,
+    listing_count   INTEGER,
+    loaded_at_utc   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_ranking (
+    make            TEXT,
+    model           TEXT,
+    listing_count   INTEGER,
+    loaded_at_utc   TEXT NOT NULL,
+    PRIMARY KEY (make, model)
+);
+"""
+
+METHODOLOGY_VIEW = """
+CREATE VIEW IF NOT EXISTS v_methodology_note AS
+SELECT
+  'ad-listing-volume-proxy' AS metric_type,
+  'Counts reflect live OpenSooq marketplace ad-listing volume at crawl time, '
+  || 'NOT official government or manufacturer sales figures. Used as a '
+  || '"most listed" demand/supply proxy only.' AS note;
+"""
+
+LISTINGS_UPSERT = """
+INSERT INTO listings (
+    listing_id, make, model, trim, year, condition, price_sar, mileage_km,
+    fuel, spec, city, neighborhood, listing_title, source_page, loaded_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(listing_id) DO UPDATE SET
+    make=excluded.make, model=excluded.model, trim=excluded.trim,
+    year=excluded.year, condition=excluded.condition,
+    price_sar=excluded.price_sar, mileage_km=excluded.mileage_km,
+    fuel=excluded.fuel, spec=excluded.spec, city=excluded.city,
+    neighborhood=excluded.neighborhood, listing_title=excluded.listing_title,
+    source_page=excluded.source_page, loaded_at_utc=excluded.loaded_at_utc;
+"""
+
+MAKE_RANKING_UPSERT = """
+INSERT INTO make_ranking (make, listing_count, loaded_at_utc)
+VALUES (?, ?, ?)
+ON CONFLICT(make) DO UPDATE SET
+    listing_count=excluded.listing_count, loaded_at_utc=excluded.loaded_at_utc;
+"""
+
+MODEL_RANKING_UPSERT = """
+INSERT INTO model_ranking (make, model, listing_count, loaded_at_utc)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(make, model) DO UPDATE SET
+    listing_count=excluded.listing_count, loaded_at_utc=excluded.loaded_at_utc;
+"""
+
+
+def _listing_id(row) -> str:
+    key = f"{row.make}|{row.model}|{row.trim}|{row.year}|{row.price_sar}|{row.mileage_km}|{row.listing_title}"
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def main():
+    for name in ("listings.parquet", "make_ranking.parquet", "model_ranking.parquet"):
+        if not (PROCESSED_DIR / name).exists():
+            raise SystemExit(f"{PROCESSED_DIR / name} not found. Run transform.py first.")
+
+    listings_df = pd.read_parquet(PROCESSED_DIR / "listings.parquet")
+    make_df = pd.read_parquet(PROCESSED_DIR / "make_ranking.parquet")
+    model_df = pd.read_parquet(PROCESSED_DIR / "model_ranking.parquet")
+    print(f"Read {len(listings_df)} listings, {len(make_df)} makes, {len(model_df)} make+model combos")
+
+    loaded_at = datetime.now(timezone.utc).isoformat()
+
+    WAREHOUSE_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(LISTINGS_SCHEMA)
+        conn.executescript(RANKING_SCHEMA)
+        conn.executescript(METHODOLOGY_VIEW)
+
+        listing_rows = [
+            (
+                _listing_id(r), r.make, r.model, r.trim, r.year, r.condition,
+                int(r.price_sar) if pd.notna(r.price_sar) else None,
+                int(r.mileage_km) if pd.notna(r.mileage_km) else None,
+                r.fuel, r.spec, r.city, r.neighborhood, r.listing_title,
+                r.source_page, loaded_at,
+            )
+            for r in listings_df.itertuples(index=False)
+        ]
+        conn.executemany(LISTINGS_UPSERT, listing_rows)
+
+        make_rows = [
+            (r.make, int(r.listing_count), loaded_at)
+            for r in make_df.itertuples(index=False)
+        ]
+        conn.executemany(MAKE_RANKING_UPSERT, make_rows)
+
+        model_rows = [
+            (r.make, r.model, int(r.listing_count), loaded_at)
+            for r in model_df.itertuples(index=False)
+        ]
+        conn.executemany(MODEL_RANKING_UPSERT, model_rows)
+
+        conn.commit()
+
+        total_listings = conn.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
+        print(f"Upserted {len(listing_rows)} listing rows. Warehouse table now has {total_listings} total rows.")
+
+        print("\nTop 10 most-listed makes (ad-volume proxy):")
+        for row in conn.execute(
+            "SELECT make, listing_count FROM make_ranking ORDER BY listing_count DESC LIMIT 10"
+        ):
+            print(" ", row)
+    finally:
+        conn.close()
+
+    print(f"\nWarehouse file: {DB_PATH}")
+
+
+if __name__ == "__main__":
+    main()
