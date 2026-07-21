@@ -1,5 +1,7 @@
 # Saudi Arabia Car Market Pipeline (Most-Listed, Not Official Sales)
 
+[![CI](https://github.com/i-mran905/Saudi-Arabian-Marketplace-for-cars-/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mran905/Saudi-Arabian-Marketplace-for-cars-/actions/workflows/ci.yml)
+
 A small end-to-end data pipeline that answers "which cars show up most in
 live for-sale listings in Saudi Arabia" by scraping a real classifieds
 marketplace. Built as a companion piece to my Warsaw Data Engineer job-market
@@ -25,9 +27,12 @@ honest.
 
 ## Pipeline
 
-```
-ingest.py  -->  transform.py  -->  load.py  -->  (Power BI / any SQL client)
- (Apify)         (PySpark)       (SQLite)
+```mermaid
+flowchart LR
+    A[OpenSooq Saudi Arabia\nApify website-content-crawler] -->|ingest.py| B[(data/raw/\ntimestamped JSON)]
+    B -->|transform.py\nPySpark| C[(data/processed/\nlistings + make_ranking + model_ranking)]
+    C -->|load.py\nUPSERT| D[(data/warehouse/\nsaudi_cars.db — SQLite)]
+    D --> E[Power BI /\nany SQL client]
 ```
 
 1. **`ingest.py`** — Crawls `sa.opensooq.com/en/cars/cars-for-sale` (10 pages,
@@ -43,14 +48,32 @@ ingest.py  -->  transform.py  -->  load.py  -->  (Power BI / any SQL client)
    `model` text against a canonical list of ~40 known Saudi-market car makes
    (checking two-word makes like "Land Rover" and "Mercedes Benz" first) so
    counts roll up under the correct brand instead of the ingest step's looser
-   guess. Outputs three tables: `listings` (per-row, cleaned), `make_ranking`
-   (count by make), and `model_ranking` (count by make+model).
+   guess. That re-splitting logic lives in `normalize.py` now (see below) so
+   it's testable on its own. Outputs three tables: `listings` (per-row,
+   cleaned), `make_ranking` (count by make), and `model_ranking` (count by
+   make+model).
 
 3. **`load.py`** — Loads all three into a SQLite warehouse
    (`data/warehouse/saudi_cars.db`) with upsert keyed on a content hash, so
    re-running the pipeline on a new crawl updates instead of duplicating.
    Includes a `v_methodology_note` view so the ad-volume-not-sales caveat
    travels with the database file itself, not just this README.
+
+## Project structure
+
+```
+.
+├── ingest.py              # Apify crawl -> data/raw/*.json
+├── transform.py           # PySpark clean/dedupe -> data/processed/
+├── load.py                # parquet -> SQLite warehouse (upsert)
+├── normalize.py           # make/model re-splitting, split out so it's testable
+├── tests/
+│   ├── test_normalize.py
+│   └── test_ingest.py     # tests the regex parser, not the live crawl
+├── sample_output/
+├── requirements.txt
+└── requirements-dev.txt   # pytest, ruff — only needed if you're developing on this
+```
 
 ## Sample output
 
@@ -83,6 +106,20 @@ python ingest.py --pages 10   # -> data/raw/raw_opensooq_cars_*.json
 python transform.py            # -> data/processed/{listings,make_ranking,model_ranking}.parquet + .csv
 python load.py                  # -> data/warehouse/saudi_cars.db
 ```
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+ruff format --check .
+pytest
+```
+
+Same three commands run in CI. Tests cover `normalize.py` (the make/model
+re-splitting) and `ingest.py`'s regex parser — both run against sample
+text/data, no live crawl or Spark session involved. `transform.py`'s actual
+Spark job and the live OpenSooq crawl are still just manually verified.
 
 ## Stack
 
