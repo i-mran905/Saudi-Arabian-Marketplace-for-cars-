@@ -23,11 +23,17 @@ Run:
 
 import argparse
 import json
+import logging
+import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from apify_client import ApifyClient
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent
 RAW_DIR = BASE_DIR / "data" / "raw"
@@ -97,11 +103,9 @@ def parse_page_text(text: str, page_url: str) -> list[dict]:
 
 
 def run_ingest(pages: int = 10) -> Path:
-    import os
-
     token = os.environ.get("APIFY_API_TOKEN")
     if not token:
-        raise SystemExit("Set APIFY_API_TOKEN before running ingest.py")
+        sys.exit("Set APIFY_API_TOKEN before running ingest.py")
 
     client = ApifyClient(token)
 
@@ -114,20 +118,22 @@ def run_ingest(pages: int = 10) -> Path:
         "proxyConfiguration": {"useApifyProxy": True},
     }
 
-    print(f"Starting Apify actor {ACTOR_ID} for {pages} OpenSooq listing pages...")
-    run = client.actor(ACTOR_ID).call(run_input=run_input)
+    logger.info("Starting Apify actor %s for %d OpenSooq listing pages...", ACTOR_ID, pages)
+    try:
+        run = client.actor(ACTOR_ID).call(run_input=run_input)
+    except Exception as exc:
+        sys.exit(f"Apify actor run failed: {exc}")
+
     dataset_id = run["defaultDatasetId"]
     run_id = run["id"]
-    print(f"Run {run_id} complete. Dataset: {dataset_id}")
+    logger.info("Run %s complete. Dataset: %s", run_id, dataset_id)
 
     all_listings = []
     pages_crawled = 0
     offset = 0
     batch_size = 3
     while True:
-        page = client.dataset(dataset_id).list_items(
-            limit=batch_size, offset=offset, fields=["url", "text"]
-        )
+        page = client.dataset(dataset_id).list_items(limit=batch_size, offset=offset, fields=["url", "text"])
         if not page.items:
             break
         for item in page.items:
@@ -156,7 +162,7 @@ def run_ingest(pages: int = 10) -> Path:
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(wrapper, f, ensure_ascii=False, indent=2)
 
-    print(f"Parsed {len(all_listings)} listings from {pages_crawled} pages -> {out_path}")
+    logger.info("Parsed %d listings from %d pages -> %s", len(all_listings), pages_crawled, out_path)
     return out_path
 
 

@@ -11,7 +11,9 @@ What "cleaning" means here:
     "Toyota RAV" as the make and "4 XLE" as the model/trim for a Toyota RAV4).
     This step re-splits `make` + `model_trim_raw` against a canonical list of
     known Saudi-market car makes (checking two-word makes like "Land Rover"
-    and "Mercedes Benz" first) so counts roll up under the correct brand.
+    and "Mercedes Benz" first) so counts roll up under the correct brand. The
+    matching logic itself lives in normalize.py (unit-tested there, since it
+    doesn't need Spark to run).
   - Drops exact duplicate listings (same price/year/make/model/mileage/title —
     a listing occasionally repeats across adjacent crawl pages as the site's
     own sort order shifts between requests).
@@ -23,54 +25,27 @@ Run:
 """
 
 import glob
-import os
-
-os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
-
 import json
+import logging
+import os
 import shutil
 from pathlib import Path
+from typing import Optional
+
+os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType
 
+from normalize import split_make_model
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
 BASE_DIR = Path(__file__).parent
 RAW_DIR = BASE_DIR / "data" / "raw"
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
-
-# Canonical Saudi-market makes, longest (multi-word) first so the matcher
-# doesn't stop early on "Land" when the real make is "Land Rover".
-KNOWN_MAKES = sorted(
-    [
-        "Land Rover", "Mercedes Benz", "Range Rover",
-        "Toyota", "Hyundai", "Ford", "Kia", "Chevrolet", "Nissan", "Honda",
-        "Mazda", "BMW", "Mitsubishi", "Isuzu", "GMC", "Cadillac", "Dodge",
-        "Renault", "Peugeot", "MG", "Changan", "Haval", "GAC", "BAIC",
-        "Geely", "Suzuki", "Lexus", "Porsche", "MINI", "Infiniti", "Jetour",
-        "Xpeng", "BYD", "Foton", "Audi", "Chrysler", "Fiat", "Mercury",
-        "Tank", "Volkswagen", "Skoda", "Jeep", "Subaru", "Volvo", "Jaguar",
-    ],
-    key=len,
-    reverse=True,
-)
-
-
-def split_make_model(make_raw: str, model_trim_raw: str):
-    """Re-derive (make, model, trim) from the ingest's loose make/model split."""
-    combined = f"{make_raw} {model_trim_raw}".strip()
-    for known in KNOWN_MAKES:
-        if combined.lower().startswith(known.lower() + " ") or combined.lower() == known.lower():
-            remainder = combined[len(known):].strip()
-            parts = remainder.split(" ", 1)
-            model = parts[0] if parts else ""
-            trim = parts[1] if len(parts) > 1 else ""
-            return known, model, trim
-    # Fallback: trust the original loose split.
-    parts = model_trim_raw.split(" ", 1)
-    model = parts[0] if parts else ""
-    trim = parts[1] if len(parts) > 1 else ""
-    return make_raw, model, trim
 
 
 def find_latest_raw_file() -> Path:
@@ -80,18 +55,33 @@ def find_latest_raw_file() -> Path:
     return Path(candidates[-1])
 
 
-def main(input_path: Path = None):
+def main(input_path: Optional[Path] = None) -> None:
     input_path = input_path or find_latest_raw_file()
-    print(f"Reading {input_path}")
+    logger.info("Reading %s", input_path)
 
-    with open(input_path, encoding="utf-8") as f:
-        wrapper = json.load(f)
+    try:
+        with open(input_path, encoding="utf-8") as f:
+            wrapper = json.load(f)
+    except FileNotFoundError:
+        raise SystemExit(f"Input file not found: {input_path}") from None
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"{input_path} is not valid JSON ({exc}). Was the crawl interrupted?") from exc
+
     items = wrapper["items"]
-    print(f"{len(items)} raw listing rows, note: {wrapper.get('note', '')[:80]}...")
+    logger.info("%d raw listing rows. note: %s...", len(items), wrapper.get("note", "")[:80])
+    if not items:
+        logger.warning("Snapshot has zero listings — nothing to transform.")
 
     spark = SparkSession.builder.appName("saudi-cars-transform").master("local[*]").getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
 
+    try:
+        _transform(spark, items)
+    finally:
+        spark.stop()
+
+
+def _transform(spark, items: list) -> None:
     df = spark.createDataFrame(items)
 
     # dedupe exact repeat listings (can appear on adjacent pages as sort order shifts)
@@ -99,27 +89,37 @@ def main(input_path: Path = None):
     before = df.count()
     df = df.dropDuplicates(dedup_cols)
     after = df.count()
-    print(f"Deduped {before} -> {after} rows")
+    logger.info("Deduped %d -> %d rows", before, after)
 
-    split_udf = F.udf(
-        lambda make, model_trim: json.dumps(split_make_model(make, model_trim)), StringType()
-    )
+    split_udf = F.udf(lambda make, model_trim: json.dumps(split_make_model(make, model_trim)), StringType())
     df = df.withColumn("_split", split_udf(F.col("make"), F.col("model_trim_raw")))
-    df = df.withColumn(
-        "make_clean", F.get_json_object(F.col("_split"), "$[0]")
-    ).withColumn(
-        "model_clean", F.get_json_object(F.col("_split"), "$[1]")
-    ).withColumn(
-        "trim_clean", F.get_json_object(F.col("_split"), "$[2]")
-    ).drop("_split")
+    df = (
+        df.withColumn("make_clean", F.get_json_object(F.col("_split"), "$[0]"))
+        .withColumn("model_clean", F.get_json_object(F.col("_split"), "$[1]"))
+        .withColumn("trim_clean", F.get_json_object(F.col("_split"), "$[2]"))
+        .drop("_split")
+    )
 
-    listings = df.select(
-        "make_clean", "model_clean", "trim_clean", "year", "condition",
-        "price_sar", "mileage_km", "fuel", "spec", "city", "neighborhood",
-        "listing_title", "source_page",
-    ).withColumnRenamed("make_clean", "make").withColumnRenamed(
-        "model_clean", "model"
-    ).withColumnRenamed("trim_clean", "trim")
+    listings = (
+        df.select(
+            "make_clean",
+            "model_clean",
+            "trim_clean",
+            "year",
+            "condition",
+            "price_sar",
+            "mileage_km",
+            "fuel",
+            "spec",
+            "city",
+            "neighborhood",
+            "listing_title",
+            "source_page",
+        )
+        .withColumnRenamed("make_clean", "make")
+        .withColumnRenamed("model_clean", "model")
+        .withColumnRenamed("trim_clean", "trim")
+    )
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -131,11 +131,9 @@ def main(input_path: Path = None):
     _write_single_csv(listings, PROCESSED_DIR / "listings.csv")
 
     make_ranking = (
-        listings.groupBy("make")
-        .agg(F.count("*").alias("listing_count"))
-        .orderBy(F.desc("listing_count"))
+        listings.groupBy("make").agg(F.count("*").alias("listing_count")).orderBy(F.desc("listing_count"))
     )
-    print("\nMost-listed makes (ad-volume proxy, NOT sales figures):")
+    logger.info("Most-listed makes (ad-volume proxy, NOT sales figures):")
     make_ranking.show(20, truncate=False)
 
     make_ranking_parquet = PROCESSED_DIR / "make_ranking.parquet"
@@ -149,7 +147,7 @@ def main(input_path: Path = None):
         .agg(F.count("*").alias("listing_count"))
         .orderBy(F.desc("listing_count"))
     )
-    print("\nMost-listed make+model combos:")
+    logger.info("Most-listed make+model combos:")
     model_ranking.show(20, truncate=False)
 
     model_ranking_parquet = PROCESSED_DIR / "model_ranking.parquet"
@@ -158,8 +156,7 @@ def main(input_path: Path = None):
     model_ranking.write.parquet(str(model_ranking_parquet))
     _write_single_csv(model_ranking, PROCESSED_DIR / "model_ranking.csv")
 
-    print(f"\nWrote outputs to {PROCESSED_DIR}")
-    spark.stop()
+    logger.info("Wrote outputs to %s", PROCESSED_DIR)
 
 
 def _write_single_csv(spark_df, out_path: Path):

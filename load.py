@@ -17,11 +17,15 @@ Run:
 """
 
 import hashlib
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
@@ -106,7 +110,7 @@ def _listing_id(row) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
-def main():
+def main() -> None:
     for name in ("listings.parquet", "make_ranking.parquet", "model_ranking.parquet"):
         if not (PROCESSED_DIR / name).exists():
             raise SystemExit(f"{PROCESSED_DIR / name} not found. Run transform.py first.")
@@ -114,7 +118,16 @@ def main():
     listings_df = pd.read_parquet(PROCESSED_DIR / "listings.parquet")
     make_df = pd.read_parquet(PROCESSED_DIR / "make_ranking.parquet")
     model_df = pd.read_parquet(PROCESSED_DIR / "model_ranking.parquet")
-    print(f"Read {len(listings_df)} listings, {len(make_df)} makes, {len(model_df)} make+model combos")
+    logger.info(
+        "Read %d listings, %d makes, %d make+model combos",
+        len(listings_df),
+        len(make_df),
+        len(model_df),
+    )
+
+    if listings_df.empty:
+        logger.warning("No listings to load — nothing to do.")
+        return
 
     loaded_at = datetime.now(timezone.utc).isoformat()
 
@@ -127,42 +140,55 @@ def main():
 
         listing_rows = [
             (
-                _listing_id(r), r.make, r.model, r.trim, r.year, r.condition,
+                _listing_id(r),
+                r.make,
+                r.model,
+                r.trim,
+                r.year,
+                r.condition,
                 int(r.price_sar) if pd.notna(r.price_sar) else None,
                 int(r.mileage_km) if pd.notna(r.mileage_km) else None,
-                r.fuel, r.spec, r.city, r.neighborhood, r.listing_title,
-                r.source_page, loaded_at,
+                r.fuel,
+                r.spec,
+                r.city,
+                r.neighborhood,
+                r.listing_title,
+                r.source_page,
+                loaded_at,
             )
             for r in listings_df.itertuples(index=False)
         ]
-        conn.executemany(LISTINGS_UPSERT, listing_rows)
-
-        make_rows = [
-            (r.make, int(r.listing_count), loaded_at)
-            for r in make_df.itertuples(index=False)
-        ]
-        conn.executemany(MAKE_RANKING_UPSERT, make_rows)
+        make_rows = [(r.make, int(r.listing_count), loaded_at) for r in make_df.itertuples(index=False)]
 
         model_rows = [
-            (r.make, r.model, int(r.listing_count), loaded_at)
-            for r in model_df.itertuples(index=False)
+            (r.make, r.model, int(r.listing_count), loaded_at) for r in model_df.itertuples(index=False)
         ]
-        conn.executemany(MODEL_RANKING_UPSERT, model_rows)
 
-        conn.commit()
+        try:
+            conn.executemany(LISTINGS_UPSERT, listing_rows)
+            conn.executemany(MAKE_RANKING_UPSERT, make_rows)
+            conn.executemany(MODEL_RANKING_UPSERT, model_rows)
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            raise
 
         total_listings = conn.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
-        print(f"Upserted {len(listing_rows)} listing rows. Warehouse table now has {total_listings} total rows.")
+        logger.info(
+            "Upserted %d listing rows. Warehouse table now has %d total rows.",
+            len(listing_rows),
+            total_listings,
+        )
 
-        print("\nTop 10 most-listed makes (ad-volume proxy):")
+        logger.info("Top 10 most-listed makes (ad-volume proxy):")
         for row in conn.execute(
             "SELECT make, listing_count FROM make_ranking ORDER BY listing_count DESC LIMIT 10"
         ):
-            print(" ", row)
+            logger.info("  %s", row)
     finally:
         conn.close()
 
-    print(f"\nWarehouse file: {DB_PATH}")
+    logger.info("Warehouse file: %s", DB_PATH)
 
 
 if __name__ == "__main__":
