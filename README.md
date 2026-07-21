@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/i-mran905/Saudi-Arabian-Marketplace-for-cars-/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mran905/Saudi-Arabian-Marketplace-for-cars-/actions/workflows/ci.yml)
 
-A small end-to-end data pipeline that answers "which cars show up most in
+A small end to end data pipeline that answers "which cars show up most in
 live for-sale listings in Saudi Arabia" by scraping a real classifieds
-marketplace. Built as a companion piece to my Warsaw Data Engineer job-market
+marketplace. Built as a companion piece to my Warsaw Data Engineer job market
 pipeline, but themed around my actual background: I studied EV/hybrid vehicle
 engineering before pivoting into data engineering, so this points the same
 ingest -> transform -> load architecture at the automotive market instead.
