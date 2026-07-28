@@ -50,8 +50,9 @@ updates it in place instead of duplicating.
 | `listing_count` | INTEGER | |
 | `loaded_at_utc` | TEXT | NOT NULL. |
 
-Composite primary key `(make, model)`, so the same make+model upserts rather
-than duplicates.
+Composite primary key `(make, model)`. Both ranking tables are replaced
+transactionally on every load because they describe the latest crawl. This
+also removes makes or models that are absent from a newer snapshot.
 
 ## `v_methodology_note` view
 

@@ -22,6 +22,12 @@ JVM and no live crawl:
 - the "Older than 2015" year format,
 - text with no listings returning an empty list.
 
+`tests/test_load.py` — the SQLite warehouse load:
+
+- ranking tables are replaced by a newer crawl,
+- makes and models absent from the newer snapshot do not remain as stale
+  ranking rows.
+
 Run them:
 
 ```bash
@@ -31,9 +37,9 @@ pytest
 
 ## Why the scope is what it is
 
-`parse_page_text` and `split_make_model` are where every parsing and
-classification bug would live, and both are pure functions — so they're
-tested directly. What's *not* unit-tested:
+The parsing and classification functions are tested directly, and the
+snapshot behavior of the SQLite ranking tables has a database-level test.
+What's *not* unit-tested:
 
 - **The live crawl** in `ingest.py` (the Apify call and dataset paging) —
   needs a mocked client, not done yet.

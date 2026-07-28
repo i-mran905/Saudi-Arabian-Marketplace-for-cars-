@@ -21,6 +21,7 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 
@@ -90,49 +91,23 @@ ON CONFLICT(listing_id) DO UPDATE SET
     source_page=excluded.source_page, loaded_at_utc=excluded.loaded_at_utc;
 """
 
-MAKE_RANKING_UPSERT = """
-INSERT INTO make_ranking (make, listing_count, loaded_at_utc)
-VALUES (?, ?, ?)
-ON CONFLICT(make) DO UPDATE SET
-    listing_count=excluded.listing_count, loaded_at_utc=excluded.loaded_at_utc;
-"""
-
-MODEL_RANKING_UPSERT = """
-INSERT INTO model_ranking (make, model, listing_count, loaded_at_utc)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(make, model) DO UPDATE SET
-    listing_count=excluded.listing_count, loaded_at_utc=excluded.loaded_at_utc;
-"""
-
 
 def _listing_id(row) -> str:
     key = f"{row.make}|{row.model}|{row.trim}|{row.year}|{row.price_sar}|{row.mileage_km}|{row.listing_title}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
-def main() -> None:
-    for name in ("listings.parquet", "make_ranking.parquet", "model_ranking.parquet"):
-        if not (PROCESSED_DIR / name).exists():
-            raise SystemExit(f"{PROCESSED_DIR / name} not found. Run transform.py first.")
-
-    listings_df = pd.read_parquet(PROCESSED_DIR / "listings.parquet")
-    make_df = pd.read_parquet(PROCESSED_DIR / "make_ranking.parquet")
-    model_df = pd.read_parquet(PROCESSED_DIR / "model_ranking.parquet")
-    logger.info(
-        "Read %d listings, %d makes, %d make+model combos",
-        len(listings_df),
-        len(make_df),
-        len(model_df),
-    )
-
-    if listings_df.empty:
-        logger.warning("No listings to load — nothing to do.")
-        return
-
-    loaded_at = datetime.now(timezone.utc).isoformat()
-
-    WAREHOUSE_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+def write_warehouse(
+    listings_df: pd.DataFrame,
+    make_df: pd.DataFrame,
+    model_df: pd.DataFrame,
+    db_path: Path,
+    loaded_at: Optional[str] = None,
+) -> int:
+    """Load one crawl snapshot and return the number of stored listings."""
+    loaded_at = loaded_at or datetime.now(timezone.utc).isoformat()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
     try:
         conn.execute(LISTINGS_SCHEMA)
         conn.executescript(RANKING_SCHEMA)
@@ -166,8 +141,25 @@ def main() -> None:
 
         try:
             conn.executemany(LISTINGS_UPSERT, listing_rows)
-            conn.executemany(MAKE_RANKING_UPSERT, make_rows)
-            conn.executemany(MODEL_RANKING_UPSERT, model_rows)
+            # Rankings represent the current crawl, not all listings ever
+            # observed. Replace them inside the same transaction so makes or
+            # models absent from a later snapshot cannot remain as stale rows.
+            conn.execute("DELETE FROM make_ranking")
+            conn.execute("DELETE FROM model_ranking")
+            conn.executemany(
+                """
+                INSERT INTO make_ranking (make, listing_count, loaded_at_utc)
+                VALUES (?, ?, ?)
+                """,
+                make_rows,
+            )
+            conn.executemany(
+                """
+                INSERT INTO model_ranking (make, model, listing_count, loaded_at_utc)
+                VALUES (?, ?, ?, ?)
+                """,
+                model_rows,
+            )
             conn.commit()
         except sqlite3.Error:
             conn.rollback()
@@ -185,9 +177,31 @@ def main() -> None:
             "SELECT make, listing_count FROM make_ranking ORDER BY listing_count DESC LIMIT 10"
         ):
             logger.info("  %s", row)
+        return total_listings
     finally:
         conn.close()
 
+
+def main() -> None:
+    for name in ("listings.parquet", "make_ranking.parquet", "model_ranking.parquet"):
+        if not (PROCESSED_DIR / name).exists():
+            raise SystemExit(f"{PROCESSED_DIR / name} not found. Run transform.py first.")
+
+    listings_df = pd.read_parquet(PROCESSED_DIR / "listings.parquet")
+    make_df = pd.read_parquet(PROCESSED_DIR / "make_ranking.parquet")
+    model_df = pd.read_parquet(PROCESSED_DIR / "model_ranking.parquet")
+    logger.info(
+        "Read %d listings, %d makes, %d make+model combos",
+        len(listings_df),
+        len(make_df),
+        len(model_df),
+    )
+
+    if listings_df.empty:
+        logger.warning("No listings to load — nothing to do.")
+        return
+
+    write_warehouse(listings_df, make_df, model_df, DB_PATH)
     logger.info("Warehouse file: %s", DB_PATH)
 
 
