@@ -93,7 +93,9 @@ key, and which ranking table to trust — are in
 - **Make normalization** against a canonical `KNOWN_MAKES` list, multi-word
   makes checked first, so brands roll up correctly.
 - **Metric naming** — `listing_count` everywhere, never `sales`.
-- **Idempotent load** keyed on a content hash so re-crawls update in place.
+- **Duplicate protection** keyed on a content hash. Identical rows do not
+  duplicate; a listing whose price or mileage changes receives a new ID
+  because the source does not expose a stable listing identifier.
 
 ## Error handling strategy
 

@@ -10,7 +10,9 @@ Writes: data/warehouse/saudi_cars.db  (tables: listings, make_ranking, model_ran
 Why SQLite: same reasoning as the Warsaw jobs pipeline — zero setup, one
 portable file, opens directly in Power BI / DB Browser for SQLite / any
 SQL client. `listings` is keyed on a synthetic hash of its own content so
-re-running load after a fresh crawl snapshot upserts instead of duplicating.
+identical rows do not duplicate across loads. A listing whose hashed content
+changes is stored as a new row because the crawl does not expose a stable
+listing identifier.
 
 Run:
   python load.py
