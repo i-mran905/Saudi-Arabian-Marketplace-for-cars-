@@ -31,8 +31,10 @@ slightly-off row than a lost one.
 Classifieds listings have no stable public ID in the crawled text, so
 `load.py` derives `listing_id` as a SHA-1 hash of the listing's own content
 (make, model, trim, year, price, mileage, title). This makes the load
-idempotent: the same listing crawled again hashes to the same ID and updates
-in place instead of duplicating.
+repeatable for identical rows: unchanged content hashes to the same ID and
+does not duplicate. If price or mileage changes, the row receives a new ID.
+The crawler output does not provide a stable listing ID that could safely
+connect versions.
 
 ## Two ranking tables, and which one to trust
 
@@ -45,7 +47,7 @@ table.
 
 ## SQLite, logging, UPSERT
 
-Same reasoning as the companion Warsaw pipeline: SQLite because it's a
-zero-setup single-user analytics store that opens in any SQL client;
-`logging` over `print` so output is timestamped and filterable; UPSERT so
-loads are idempotent and re-runnable.
+Same reasoning as the companion Warsaw pipeline: SQLite because it is a
+zero-setup single-user analytics store; `logging` over `print` so output is
+timestamped and filterable; an upsert prevents duplicate rows when the
+content hash is unchanged.

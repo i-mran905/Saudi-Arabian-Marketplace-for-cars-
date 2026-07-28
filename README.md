@@ -1,6 +1,6 @@
 # Saudi Arabia Car Market Pipeline (Most-Listed, Not Official Sales)
 
-[![CI](https://github.com/i-mran905/Saudi-Arabian-Marketplace-for-cars-/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mran905/Saudi-Arabian-Marketplace-for-cars-/actions/workflows/ci.yml)
+[![CI](https://github.com/i-mran905/saudicarmarketdatapipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/i-mran905/saudicarmarketdatapipeline/actions/workflows/ci.yml)
 
 An end-to-end batch data pipeline that answers "which cars show up most in
 live for-sale listings in Saudi Arabia" by crawling a real classifieds
@@ -18,31 +18,16 @@ wrote.
 
 ## Read this before the numbers: this is not sales data
 
-**This measures ad-listing volume, not vehicle sales.** Saudi Arabia's real
-new-car sales figures exist but sit behind a paid membership, and no free API
-or actor exposes government/OEM sales registries. Rather than fabricate
-numbers or silently substitute something else, this project counts how many
-cars of each make/model are **currently advertised for sale** on OpenSooq
-Saudi Arabia — a demand/supply proxy, explicitly not a sales claim. Every
-table and column says `listing_count`, not `sales`, and the warehouse ships a
-`v_methodology_note` view so the caveat travels with the database itself. See
-[`docs/limitations.md`](docs/limitations.md).
+**This measures ad-listing volume, not vehicle sales.** It counts how many
+cars of each make and model were advertised on OpenSooq Saudi Arabia at crawl
+time. Every table and column uses `listing_count`, and the warehouse includes
+a `v_methodology_note` view. See [`docs/limitations.md`](docs/limitations.md).
 
 ## Business problem
 
-Which car brands and models dominate the Saudi second-hand/classifieds
-market right now? That's a real question for anyone in automotive retail,
-insurance, or parts — and a natural fit for my mechanical/EV background. This
-answers it with live marketplace data, while being scrupulous about what the
-metric does and doesn't mean.
-
-## Why this project exists
-
-Coming from EV/hybrid engineering into data engineering, I wanted a second
-end-to-end pipeline that (a) reused a solid architecture on a different data
-shape — messy crawled text instead of a clean API — and (b) let me
-demonstrate handling a genuinely awkward data-integrity question honestly,
-rather than overstating what the numbers show.
+The project asks which makes and models appear most often in Saudi
+second-hand listings. It reuses the three-stage design of my Warsaw pipeline
+with a more difficult source: loosely structured text from crawled pages.
 
 ## Architecture
 
@@ -107,8 +92,10 @@ key, and which ranking table to trust — are in
   the site's sort order shifts).
 - **Make normalization** against a canonical `KNOWN_MAKES` list, multi-word
   makes checked first, so brands roll up correctly.
-- **Honest metric naming** — `listing_count` everywhere, never `sales`.
-- **Idempotent load** keyed on a content hash so re-crawls update in place.
+- **Metric naming** — `listing_count` everywhere, never `sales`.
+- **Duplicate protection** keyed on a content hash. Identical rows do not
+  duplicate; a listing whose price or mileage changes receives a new ID
+  because the source does not expose a stable listing identifier.
 
 ## Error handling strategy
 
@@ -170,14 +157,6 @@ most-listed make (59, ~20%), then Hyundai (48) and Ford (30). At the model
 level, **Toyota Camry** led (19), ahead of Hyundai Elantra (14) and Hyundai
 Sonata (11) — again, listing volume, not sales.
 
-## Screenshots
-
-<!-- TODO: add a screenshot of the warehouse open in Power BI / DB Browser
-     showing make_ranking, and of a CI run passing. -->
-
-_Placeholder — screenshots of the ranking tables in a BI tool and a passing
-CI run to be added._
-
 ## Future improvements
 
 Fixing the multi-word model boundary, Arabic-script make handling, mocked
@@ -190,13 +169,11 @@ ingest tests, and an in-CI Spark test — see
   make/model re-splitting step exists because the crawler gives you a blob of
   text, not typed fields — most of the engineering here is in disciplining
   that mess.
-- **Naming can enforce integrity.** Committing to `listing_count` everywhere
-  and shipping a methodology view inside the database means the "not sales"
-  caveat can't get lost downstream — the schema itself protects the honest
-  reading.
-- **Know which of your outputs to trust.** The make-level ranking is solid;
-  the model-level one is approximate. Saying so plainly is more useful than
-  pretending both are equally reliable.
+- **Naming can prevent misuse.** Keeping `listing_count` in the schema makes
+  it harder to confuse marketplace listings with completed sales.
+- **Outputs have different confidence levels.** The make-level ranking is
+  more reliable than the model-level ranking because model and trim
+  boundaries remain approximate.
 
 ## License
 

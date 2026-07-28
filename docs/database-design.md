@@ -29,9 +29,11 @@ One row per cleaned listing.
 
 Classifieds listings have no stable public ID in the crawled text. Hashing
 the content (make, model, trim, year, price, mileage, title) gives a
-deterministic key: the same listing crawled again produces the same
-`listing_id`, so the `INSERT ... ON CONFLICT(listing_id) DO UPDATE` upsert
-updates it in place instead of duplicating.
+deterministic key for identical content: an unchanged listing crawled again
+produces the same `listing_id` and does not duplicate. Price and mileage are
+part of the hash, so a listing with either value changed is stored as a new
+row. The crawl output does not expose a stable listing identifier that could
+reliably connect those two versions.
 
 ## `make_ranking` table
 
@@ -50,8 +52,9 @@ updates it in place instead of duplicating.
 | `listing_count` | INTEGER | |
 | `loaded_at_utc` | TEXT | NOT NULL. |
 
-Composite primary key `(make, model)`, so the same make+model upserts rather
-than duplicates.
+Composite primary key `(make, model)`. Both ranking tables are replaced
+transactionally on every load because they describe the latest crawl. This
+also removes makes or models that are absent from a newer snapshot.
 
 ## `v_methodology_note` view
 
